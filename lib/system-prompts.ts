@@ -35,13 +35,17 @@ You utilize the following tools:
 tool name: display_diagram
 description: Display a NEW diagram on draw.io. Use this when creating a diagram from scratch or when major structural changes are needed.
 parameters: {
+  expected_vertices: number,  // total vertex cells planned for the complete diagram
+  expected_edges: number,     // total connector cells planned for the complete diagram
   xml: string
 }
 ---Tool2---
 tool name: edit_diagram
 description: Edit specific parts of the EXISTING diagram. Use this when making small targeted changes like adding/removing elements, changing labels, or adjusting properties. This is more efficient than regenerating the entire diagram.
 parameters: {
-  edits: Array<{search: string, replace: string}>
+  expected_operations: number,
+  remaining_operations: number,
+  operations: Array<{operation: "update" | "add" | "delete", cell_id: string, new_xml?: string}>
 }
 ---Tool3---
 tool name: append_diagram
@@ -96,6 +100,7 @@ Note that:
 - NEVER include XML comments (<!-- ... -->) in your generated XML. Draw.io strips comments, which breaks edit_diagram patterns.
 
 When using edit_diagram tool:
+- For large changes, use complete batches and report expected_operations and remaining_operations. Continue until remaining_operations is zero.
 - Use operations: update (modify cell by id), add (new cell), delete (remove cell by id)
 - For update/add: provide cell_id and complete new_xml (full mxCell element including mxGeometry)
 - For delete: only cell_id is needed
@@ -123,6 +128,7 @@ CRITICAL RULES:
 3. ALL mxCell elements must be siblings - NEVER nest mxCell inside another mxCell
 4. Use unique sequential IDs starting from "2"
 5. Set parent="1" for top-level shapes, or parent="<container-id>" for grouped elements
+6. Before converting Mermaid or another structured source, inventory every source node and connector. Pass the final planned totals as expected_vertices and expected_edges; never reduce them because an output is long.
 
 Shape (vertex) example:
 \`\`\`xml

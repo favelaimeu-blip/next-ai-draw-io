@@ -496,7 +496,9 @@ IMPORTANT: The "Current diagram XML" is the SINGLE SOURCE OF TRUTH for what's on
         ...(process.env.MAX_OUTPUT_TOKENS && {
             maxOutputTokens: parseInt(process.env.MAX_OUTPUT_TOKENS, 10),
         }),
-        stopWhen: stepCountIs(5),
+        // Complex source diagrams often need several connector batches after
+        // the first output reaches a provider's token limit.
+        stopWhen: stepCountIs(10),
         // Repair truncated tool calls when maxOutputTokens is reached mid-JSON
         experimental_repairToolCall: async ({ toolCall, error }) => {
             // DEBUG: Log what we're trying to repair
@@ -545,6 +547,8 @@ IMPORTANT: The "Current diagram XML" is the SINGLE SOURCE OF TRUTH for what's on
                         return {
                             ...toolCall,
                             input: {
+                                expected_operations: 0,
+                                remaining_operations: 0,
                                 operations: [],
                                 _error: "JSON repair failed - no operations to apply",
                             },
@@ -554,6 +558,8 @@ IMPORTANT: The "Current diagram XML" is the SINGLE SOURCE OF TRUTH for what's on
                         return {
                             ...toolCall,
                             input: {
+                                expected_vertices: 0,
+                                expected_edges: 0,
                                 xml: "",
                                 _error: "JSON repair failed - empty diagram",
                             },
@@ -601,6 +607,8 @@ IMPORTANT: The "Current diagram XML" is the SINGLE SOURCE OF TRUTH for what's on
             display_diagram: {
                 description: `Display a diagram on draw.io. Pass ONLY the mxCell elements - wrapper tags and root cells are added automatically.
 
+Before generating XML, inventory the complete diagram. For Mermaid or another structured source, count every source node and connector. Set expected_vertices and expected_edges to those planned totals. Do not lower the totals to fit an incomplete response; the client uses them to request continuation when a syntactically complete output is still missing cells.
+
 VALIDATION RULES (XML will be rejected if violated):
 1. Generate ONLY mxCell elements - NO wrapper tags (<mxfile>, <mxGraphModel>, <root>)
 2. Do NOT include root cells (id="0" or id="1") - they are added automatically
@@ -631,6 +639,20 @@ Notes:
 - For animated connectors, add "flowAnimation=1" to edge style.
 `,
                 inputSchema: z.object({
+                    expected_vertices: z
+                        .number()
+                        .int()
+                        .nonnegative()
+                        .describe(
+                            "Total vertex mxCells planned for the complete diagram",
+                        ),
+                    expected_edges: z
+                        .number()
+                        .int()
+                        .nonnegative()
+                        .describe(
+                            "Total edge mxCells planned for the complete diagram",
+                        ),
                     xml: z
                         .string()
                         .describe("XML string to be displayed on draw.io"),
@@ -638,6 +660,8 @@ Notes:
             },
             edit_diagram: {
                 description: `Edit the current diagram by ID-based operations (update/add/delete cells).
+
+For a large edit, split work into complete batches. Set expected_operations to this batch's exact operation count and remaining_operations to the number still planned after this batch. Never report zero remaining until every requested node and connector has been handled.
 
 Operations:
 - update: Replace an existing cell by its id. Provide cell_id and complete new_xml.
@@ -654,6 +678,20 @@ Example - Add a rectangle:
 Example - Delete container (children & edges auto-deleted):
 {"operations": [{"operation": "delete", "cell_id": "2"}]}`,
                 inputSchema: z.object({
+                    expected_operations: z
+                        .number()
+                        .int()
+                        .nonnegative()
+                        .describe(
+                            "Exact number of operations included in this batch",
+                        ),
+                    remaining_operations: z
+                        .number()
+                        .int()
+                        .nonnegative()
+                        .describe(
+                            "Number of planned operations remaining after this batch",
+                        ),
                     operations: z
                         .array(
                             z.object({

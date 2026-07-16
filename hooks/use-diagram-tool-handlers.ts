@@ -5,6 +5,10 @@ import type {
     ValidationState,
     ValidationStatus,
 } from "@/components/chat/ValidationCard"
+import {
+    type DiagramExpectations,
+    getDiagramDeficit,
+} from "@/lib/diagram-completeness"
 import type { ValidationResult } from "@/lib/diagram-validator"
 import { formatValidationFeedback } from "@/lib/diagram-validator"
 import { isMxCellXmlComplete, wrapWithMxFile } from "@/lib/utils"
@@ -84,6 +88,7 @@ export function useDiagramToolHandlers({
 }: UseDiagramToolHandlersParams) {
     // Track validation retry count per tool call
     const validationRetryCountRef = useRef<Map<string, number>>(new Map())
+    const diagramExpectationRef = useRef<DiagramExpectations | null>(null)
 
     // Helper to update validation state
     const updateValidationState = (
@@ -127,7 +132,22 @@ export function useDiagramToolHandlers({
         toolCall: ToolCall,
         addToolOutput: AddToolOutputFn,
     ) => {
-        const { xml } = toolCall.input as { xml: string }
+        const { xml, expected_vertices, expected_edges } = toolCall.input as {
+            xml: string
+            expected_vertices?: number
+            expected_edges?: number
+        }
+
+        const expectations =
+            Number.isInteger(expected_vertices) &&
+            Number.isInteger(expected_edges) &&
+            expected_vertices !== undefined &&
+            expected_edges !== undefined
+                ? {
+                      expectedVertices: Math.max(0, expected_vertices),
+                      expectedEdges: Math.max(0, expected_edges),
+                  }
+                : null
 
         // DEBUG: Log raw input to diagnose false truncation detection
         if (DEBUG) {
@@ -144,9 +164,17 @@ export function useDiagramToolHandlers({
             console.log("[display_diagram] isTruncated:", isTruncated)
         }
 
-        if (isTruncated) {
+        const deficit = expectations
+            ? getDiagramDeficit(xml, expectations)
+            : null
+        const isMissingPlannedCells =
+            deficit !== null &&
+            (deficit.missingVertices > 0 || deficit.missingEdges > 0)
+
+        if (isTruncated || isMissingPlannedCells) {
             // Store the partial XML for continuation via append_diagram
             partialXmlRef.current = xml
+            diagramExpectationRef.current = expectations
 
             // Tell LLM to use append_diagram to continue
             const partialEnding = partialXmlRef.current.slice(-500)
@@ -154,7 +182,11 @@ export function useDiagramToolHandlers({
                 tool: "display_diagram",
                 toolCallId: toolCall.toolCallId,
                 state: "output-error",
-                errorText: `Output was truncated due to length limits. Use the append_diagram tool to continue.
+                errorText: `${
+                    isTruncated
+                        ? "Output was truncated due to length limits."
+                        : `The XML is syntactically complete but the planned diagram is incomplete. Generated ${deficit?.counts.vertices ?? 0}/${expectations?.expectedVertices ?? 0} vertices and ${deficit?.counts.edges ?? 0}/${expectations?.expectedEdges ?? 0} edges.`
+                } Use the append_diagram tool to continue.
 
 Your output ended with:
 \`\`\`
@@ -163,8 +195,9 @@ ${partialEnding}
 
 NEXT STEP: Call append_diagram with the continuation XML.
 - Do NOT include wrapper tags or root cells (id="0", id="1")
-- Start from EXACTLY where you stopped
-- Complete all remaining mxCell elements`,
+- If the last mxCell is incomplete, start from EXACTLY where it stopped
+- Otherwise, start with the next missing mxCell
+- Complete every planned vertex and edge; do not stop after only a few connectors`,
             })
             return
         }
@@ -173,6 +206,7 @@ NEXT STEP: Call append_diagram with the continuation XML.
         // (continuation is now handled via append_diagram tool)
         const finalXml = xml
         partialXmlRef.current = "" // Reset any partial from previous truncation
+        diagramExpectationRef.current = null
 
         // Wrap raw XML with full mxfile structure for draw.io
         const fullXml = wrapWithMxFile(finalXml)
@@ -377,8 +411,24 @@ ${finalXml}
         toolCall: ToolCall,
         addToolOutput: AddToolOutputFn,
     ) => {
-        const { operations } = toolCall.input as {
-            operations: DiagramOperation[]
+        const { operations, expected_operations, remaining_operations } =
+            toolCall.input as {
+                operations: DiagramOperation[]
+                expected_operations?: number
+                remaining_operations?: number
+            }
+
+        if (
+            expected_operations !== undefined &&
+            operations.length < expected_operations
+        ) {
+            addToolOutput({
+                tool: "edit_diagram",
+                toolCallId: toolCall.toolCallId,
+                state: "output-error",
+                errorText: `The edit batch was truncated: received ${operations.length}/${expected_operations} planned operations. Retry this batch with all ${expected_operations} operations before continuing.`,
+            })
+            return
         }
 
         let currentXml = ""
@@ -459,11 +509,20 @@ Please fix the operations to avoid structural issues.`,
                 return
             }
             onExport()
-            addToolOutput({
-                tool: "edit_diagram",
-                toolCallId: toolCall.toolCallId,
-                output: `Successfully applied ${operations.length} operation(s) to the diagram.`,
-            })
+            if ((remaining_operations ?? 0) > 0) {
+                addToolOutput({
+                    tool: "edit_diagram",
+                    toolCallId: toolCall.toolCallId,
+                    state: "output-error",
+                    errorText: `Applied this batch of ${operations.length} operation(s), but ${remaining_operations} planned operation(s) remain. Call edit_diagram again with the next batch and the updated remaining count.`,
+                })
+            } else {
+                addToolOutput({
+                    tool: "edit_diagram",
+                    toolCallId: toolCall.toolCallId,
+                    output: `Successfully applied ${operations.length} operation(s) to the diagram.`,
+                })
+            }
             // Clean up the shared original XML ref
             editDiagramOriginalXmlRef.current.delete(toolCall.toolCallId)
         } catch (error) {
@@ -526,13 +585,21 @@ Start your continuation with the NEXT character after where it stopped.`,
         // Append to accumulated XML
         partialXmlRef.current += xml
 
-        // Check if XML is now complete (last mxCell is complete)
+        // Check if XML is complete and contains every planned cell.
         const isComplete = isMxCellXmlComplete(partialXmlRef.current)
+        const expectations = diagramExpectationRef.current
+        const deficit = expectations
+            ? getDiagramDeficit(partialXmlRef.current, expectations)
+            : null
+        const hasAllPlannedCells =
+            deficit === null ||
+            (deficit.missingVertices === 0 && deficit.missingEdges === 0)
 
-        if (isComplete) {
+        if (isComplete && hasAllPlannedCells) {
             // Wrap and display the complete diagram
             const finalXml = partialXmlRef.current
             partialXmlRef.current = "" // Reset
+            diagramExpectationRef.current = null
 
             const fullXml = wrapWithMxFile(finalXml)
             const validationError = onDisplayChart(fullXml)
@@ -564,14 +631,22 @@ Please use display_diagram with corrected XML.`,
                 tool: "append_diagram",
                 toolCallId: toolCall.toolCallId,
                 state: "output-error",
-                errorText: `XML still incomplete (mxCell not closed). Call append_diagram again to continue.
+                errorText: `${
+                    !isComplete
+                        ? "XML still has an incomplete mxCell."
+                        : `Diagram still has ${deficit?.missingVertices ?? 0} missing vertices and ${deficit?.missingEdges ?? 0} missing edges.`
+                } Call append_diagram again to continue.
 
 Current ending:
 \`\`\`
 ${partialXmlRef.current.slice(-500)}
 \`\`\`
 
-Continue from EXACTLY where you stopped.`,
+${
+    !isComplete
+        ? "Continue from EXACTLY where you stopped."
+        : "Start with the next missing mxCell and complete every planned connector."
+}`,
             })
         }
     }
